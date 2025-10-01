@@ -4,7 +4,9 @@ import cv2
 import numpy as np
 import os
 from numpy.linalg import norm
+import threading
 import time
+from queue import Queue
 
 # -----------------------------
 # Build embeddings from saved faces
@@ -40,17 +42,14 @@ def cosine_similarity(a, b):
 def recognize_face(face_crop, target_embeddings, model_name="ArcFace", threshold=0.35):
     try:
         rep = DeepFace.represent(face_crop, model_name=model_name, enforce_detection=False)[0]["embedding"]
-
         best_match = "Unknown"
         best_score = -1
-
         for person, embeddings in target_embeddings.items():
             for ref in embeddings:
                 score = cosine_similarity(np.array(rep), np.array(ref))
                 if score > best_score:
                     best_score = score
                     best_match = person
-
         if best_score > (1 - threshold):
             return best_match, best_score
         else:
@@ -60,83 +59,96 @@ def recognize_face(face_crop, target_embeddings, model_name="ArcFace", threshold
         return "Unknown", None
 
 # -----------------------------
-# Run YOLO + tracker + recognition
+# Background detection thread
 # -----------------------------
-def run_face_tracking(detect_every_n=5):
-    # Load YOLO face detector
+def detection_thread(frame_queue, result_queue, model, target_embeddings, detect_interval=5):
+    frame_count = 0
+    while True:
+        if not frame_queue.empty():
+            frame = frame_queue.get()
+            frame_count += 1
+            if frame_count % detect_interval == 0:
+                results = model(frame)
+                detections = []
+                for box in results[0].boxes:
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    face_crop = frame[y1:y2, x1:x2]
+                    if face_crop.size == 0:
+                        continue
+                    face_crop = cv2.resize(face_crop, (160, 160))
+                    name, _ = recognize_face(face_crop, target_embeddings)
+                    color = (0, 255, 0) if name != "Unknown" else (0, 0, 255)
+                    detections.append((x1, y1, x2, y2, name, color))
+                result_queue.put(detections)
+        time.sleep(0.01)  # prevent busy-wait
+
+# -----------------------------
+# Run face tracking
+# -----------------------------
+def run_face_tracking(detect_interval=30):
+    # Load YOLO
     model = YOLO("yolov8n-face.pt")
     target_embeddings = build_embeddings()
-
+    
     cap = cv2.VideoCapture(0)
-    frame_count = 0
+    
+    trackers = []  # OpenCV trackers
+    boxes = []     # tracker boxes
+    names = []     # recognized names
+    colors = []    # bounding box colors
 
-    trackers = []   # list of OpenCV trackers
-    boxes = []      # list of bounding boxes
-    names = []      # recognized names
-    colors = []     # bounding box colors
+    # Queues for frames and detection results
+    frame_queue = Queue(maxsize=1)
+    result_queue = Queue(maxsize=1)
+
+    # Start detection thread
+    thread = threading.Thread(target=detection_thread, args=(frame_queue, result_queue, model, target_embeddings, detect_interval))
+    thread.daemon = True
+    thread.start()
 
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        frame_count += 1
 
-        # -----------------------------
-        # Run detection every N frames
-        # -----------------------------
-        if frame_count % detect_every_n == 1 or len(trackers) == 0:
+        # Send frame to detection thread
+        if frame_queue.empty():
+            frame_queue.put(frame.copy())
+
+        # Get new detections if available
+        if not result_queue.empty():
+            detections = result_queue.get()
             trackers.clear()
             boxes.clear()
             names.clear()
             colors.clear()
-
-            results = model(frame)
-
-            for box in results[0].boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-
-                # Crop + resize face
-                face_crop = frame[y1:y2, x1:x2]
-                if face_crop.size == 0:
-                    continue
-                face_crop = cv2.resize(face_crop, (160, 160))
-
-                # Recognize
-                name, score = recognize_face(face_crop, target_embeddings)
-                color = (0, 255, 0) if name != "Unknown" else (0, 0, 255)
-
-                # Initialize tracker
+            for det in detections:
+                x1, y1, x2, y2, name, color = det
                 if hasattr(cv2, 'legacy'):
                     tracker = cv2.legacy.TrackerCSRT_create()
                 else:
                     tracker = cv2.TrackerCSRT_create()
-
-                tracker.init(frame, (x1, y1, x2-x1, y2-y1))
+                tracker.init(frame, (x1, y1, x2 - x1, y2 - y1))
                 trackers.append(tracker)
                 boxes.append([x1, y1, x2, y2])
                 names.append(name)
                 colors.append(color)
 
-        # -----------------------------
         # Update trackers
-        # -----------------------------
-        else:
-            for i, tracker in enumerate(trackers):
-                success, bbox = tracker.update(frame)
-                if success:
-                    x, y, w, h = map(int, bbox)
-                    boxes[i] = [x, y, x+w, y+h]
+        for i, tracker in enumerate(trackers):
+            success, bbox = tracker.update(frame)
+            if success:
+                x, y, w, h = map(int, bbox)
+                boxes[i] = [x, y, x + w, y + h]
 
-        # -----------------------------
-        # Draw bounding boxes
-        # -----------------------------
+        # Draw boxes
         for i, (x1, y1, x2, y2) in enumerate(boxes):
             cv2.rectangle(frame, (x1, y1), (x2, y2), colors[i], 2)
             cv2.putText(frame, f"{names[i]}", (x1, y1 - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, colors[i], 2)
 
         cv2.imshow("Face Tracking", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
+        if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
     cap.release()
@@ -146,4 +158,4 @@ def run_face_tracking(detect_every_n=5):
 # Run
 # -----------------------------
 if __name__ == "__main__":
-    run_face_tracking(detect_every_n=5)
+    run_face_tracking(detect_interval=30)
